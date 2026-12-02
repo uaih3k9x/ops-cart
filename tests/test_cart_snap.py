@@ -18,6 +18,43 @@ def test_ffmpeg_grabs_one_frame():
     assert cmd[-3:] == ["1", "-y", "/tmp/b.png"]
 
 
+def test_ffmpeg_can_skip_leading_frames():
+    """#126: USB 采集棒刚开流前几帧纯黑, 跳过开头 skip 帧再取一帧; skip=0 和原来一样."""
+    cmd = cs.ffmpeg_cmd("/dev/video0", "/tmp/b.png", skip=40)
+    assert cmd[cmd.index("-vf") + 1] == "select=gte(n\\,40)"
+    assert cmd.index("-i") < cmd.index("-vf") < cmd.index("-frames:v")
+    assert cmd[-3:] == ["1", "-y", "/tmp/b.png"]
+    assert "-vf" not in cs.ffmpeg_cmd("/dev/video2", "/tmp/b.png", skip=0)
+
+
+def _v4l(tmp_path, node, name):
+    d = tmp_path / node
+    d.mkdir()
+    (d / "name").write_text(name + "\n")
+
+
+def test_skip_frames_by_device_kind(tmp_path):
+    """SC0710 不跳 (不拖慢); USB 采集棒跳 USB_SKIP_FRAMES; 认不出来按 USB (宁可慢一点也别黑图)."""
+    _v4l(tmp_path, "video0", "USB3.0 UHD: USB3.0 UHD")
+    _v4l(tmp_path, "video2", "SC0710:RAW 00.00 0001f715")
+    root = str(tmp_path)
+    assert cs.skip_frames("/dev/video2", root) == 0
+    assert cs.skip_frames("/dev/video0", root) == cs.USB_SKIP_FRAMES == 40
+    assert cs.skip_frames("/dev/video9", root) == cs.USB_SKIP_FRAMES
+
+
+def test_via_ffmpeg_uses_device_skip(monkeypatch):
+    seen = []
+
+    class R:
+        returncode, stderr = 0, b""
+    monkeypatch.setattr(cs, "skip_frames", lambda dev: 0 if dev == "/dev/video2" else 40)
+    monkeypatch.setattr(cs.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or R())
+    assert cs.via_ffmpeg("/dev/video0", "/tmp/a.png") == (True, "")
+    assert cs.via_ffmpeg("/dev/video2", "/tmp/a.png") == (True, "")
+    assert "select=gte(n\\,40)" in seen[0] and "-vf" not in seen[1]
+
+
 def test_mpv_device_from_cmdline():
     argv = ["mpv", "--wid=1", "--input-ipc-server=/run/ops-cart/mpv.sock", "av://v4l2:/dev/video0"]
     assert cs.mpv_device(argv) == "/dev/video0"

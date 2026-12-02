@@ -5,7 +5,7 @@
 
 - kiosk 开着预览: 让 mpv 经 IPC 存当前视频帧 (取的是解码后的帧, 不是屏幕, 锁屏盖住也照拿),
   等到 mpv 对这条命令的回包 (request_id 对上) 才算数;
-- 没开预览: 采集卡空着, ffmpeg 直接抓一帧. 进程间互斥 + 冷却 (#49): 同时只一个 ffmpeg, 上次抓完
+- 没开预览: 采集卡空着, ffmpeg 直接抓一帧 (USB 采集棒先跳过开头 USB_SKIP_FRAMES 帧, 刚开流是黑的, #126). 进程间互斥 + 冷却 (#49): 同时只一个 ffmpeg, 上次抓完
   FFMPEG_COOLDOWN_S 秒内不再开卡; 动手档等锁 / 等冷却 (最多 SNAP_WAIT_S), 只读档不等直接拒,
   而且只读档不管走哪条路 (mpv / ffmpeg, 截图 / OCR) 都按 READONLY_COOLDOWN_S 限速, 免得只读 Agent 把卡和 CPU 占住;
 - 要 root (采集卡是 root:video, mpv 的 socket 属 root). 不给 -o 时输出到 /run/ops-cart 下
@@ -32,6 +32,8 @@ SNAP_LOCK = "/run/ops-cart/snap.lock"   # ffmpeg 抓帧的进程间锁, 内容�
 FFMPEG_COOLDOWN_S = 3                   # 动手档: ffmpeg 两次抓帧之间
 READONLY_COOLDOWN_S = 10                # 只读档: 任何截图 / OCR 之间 (比动手档长, 让着人盯的会话)
 SNAP_WAIT_S = 25                        # 动手档等锁 / 等冷却最多多久 (> ffmpeg 超时)
+V4L_SYS = "/sys/class/video4linux"
+USB_SKIP_FRAMES = 40                    # #126: MS2130 等 USB 采集棒刚开流前几帧纯黑, 跳过再存; SC0710 不跳
 
 
 class SnapBusy(Exception):
@@ -55,8 +57,20 @@ def default_out(run_dir=RUN_DIR):
     return path
 
 
-def ffmpeg_cmd(dev, out):
-    return ["ffmpeg", "-loglevel", "error", "-f", "v4l2", "-i", dev, "-frames:v", "1", "-y", out]
+def ffmpeg_cmd(dev, out, skip=0):
+    """skip: 跳过开头几帧再取一帧 (select 的逗号要转义, 不然被当成滤镜分隔符)."""
+    vf = ["-vf", f"select=gte(n\\,{skip})"] if skip else []
+    return ["ffmpeg", "-loglevel", "error", "-f", "v4l2", "-i", dev] + vf + ["-frames:v", "1", "-y", out]
+
+
+def skip_frames(dev, sys_root=V4L_SYS):
+    """SC0710 (PCIe, 开流就有画面) 不跳; 别的 (USB 采集棒) 和认不出来的跳 USB_SKIP_FRAMES: 宁可慢一点也别给黑图."""
+    try:
+        with open(os.path.join(sys_root, os.path.basename(os.path.realpath(dev)), "name")) as f:
+            name = f.read().strip()
+    except OSError:
+        return USB_SKIP_FRAMES
+    return 0 if name.startswith("SC0710") else USB_SKIP_FRAMES
 
 
 def mpv_device(argv):
@@ -188,7 +202,7 @@ def ffmpeg_slot(path=None, cooldown=FFMPEG_COOLDOWN_S, clock=time.time, wait_s=0
 def via_ffmpeg(dev, out):
     """-> (成功?, 失败原因)."""
     try:
-        r = subprocess.run(ffmpeg_cmd(dev, out), capture_output=True, timeout=FFMPEG_TIMEOUT)
+        r = subprocess.run(ffmpeg_cmd(dev, out, skip_frames(dev)), capture_output=True, timeout=FFMPEG_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, f"ffmpeg 超时 ({FFMPEG_TIMEOUT} 秒): 采集卡没出帧, 看看信号线"
     except OSError as e:
