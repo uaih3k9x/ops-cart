@@ -73,12 +73,12 @@ menuentry 'Boot from local disk' {
     exit
 }
 
-menuentry 'Diagnostic Linux in RAM (Alpine aarch64, console login root) (HTTP fast)' {
-    linux (http,192.0.2.1)/aa64/alpine/vmlinuz-lts ip=dhcp alpine_repo=http://192.0.2.1/aa64/alpine/repo/main,http://192.0.2.1/aa64/alpine/repo/community modloop=http://192.0.2.1/aa64/alpine/modloop-lts pkgs=python3,acpica,iasl,dmidecode,pciutils,usbutils,lsblk,nvme-cli,smartmontools,efibootmgr,lshw,ethtool,iproute2 apkovl=http://192.0.2.1/aa64/alpine/ops-diag.apkovl.tar.gz ops_diag=http://192.0.2.1:8081/diag/ earlycon console=tty0 console=ttyAMA0,115200
-    initrd (http,192.0.2.1)/aa64/alpine/initramfs-lts (http,192.0.2.1)/aa64/alpine/ftgm-initrd.cpio.gz
+menuentry 'Diagnostic Linux in RAM (Alpine aarch64, console login root) (TFTP)' {
+    linux /aa64/alpine/vmlinuz-lts ip=dhcp alpine_repo=http://192.0.2.1/aa64/alpine/repo/main,http://192.0.2.1/aa64/alpine/repo/community modloop=http://192.0.2.1/aa64/alpine/modloop-lts pkgs=python3,acpica,iasl,dmidecode,pciutils,usbutils,lsblk,nvme-cli,smartmontools,efibootmgr,lshw,ethtool,iproute2 apkovl=http://192.0.2.1/aa64/alpine/ops-diag.apkovl.tar.gz ops_diag=http://192.0.2.1:8081/diag/ earlycon console=tty0 console=ttyAMA0,115200
+    initrd /aa64/alpine/initramfs-lts /aa64/alpine/ftgm-initrd.cpio.gz
 }
 
-menuentry '... (TFTP slow)' { 同上, linux/initrd 走 TFTP; modloop、包、apkovl 仍走 HTTP }
+menuentry '... (HTTP, GRUB may stall on large files)' { 同上, linux/initrd 走 GRUB 的 HTTP (http,192.0.2.1)/...; modloop、包、apkovl 两项都走 HTTP (Linux 自己下) }
 
 menuentry 'MemTest86 (PassMark Site)' {
     chainloader /mt86site/BOOTAA64.efi
@@ -162,6 +162,11 @@ D2000 走 ACPI 时 PCIe 是标准 ECAM (`PCI_HOST_GENERIC=y`), 一般通用发�
 - 选 HTTP PUT 而不是 tftp put / nc: 现有 TFTP 服务只读 (加 WRQ 等于给引导服务开写口), nc 要人每次手开监听;
   单独一个只能收文件的小服务、单独端口, 跟出引导文件的 80 口分开, 停掉它不影响引导.
 
+**TFTP 项在前 (#129)**: 一块飞腾板上 GRUB 用 HTTP 拉 28 MB initramfs 连续卡死 (`net.c timeout reading`, 推车记 BrokenPipe),
+成功时拉 13 MB 内核也要 30-60 秒; 同一块板 GRUB 用 TFTP (blksize 1024) 拉内核 1.6 秒、initramfs 3.6 秒. GRUB 的 TCP 实现
+接不住突发的大流量, TFTP 一问一答不会. 起来以后 Linux 用 HTTP 下 264 MB modloop 正常 (那是内核网卡驱动, 不经 GRUB).
+所以诊断项 TFTP 排第一, HTTP 留作备选并在标题上标明.
+
 ## 4. 文件清单 (推车 tftp 根 = /opt/pxe/tftp)
 
 ```
@@ -236,7 +241,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://<PXE_IP>/aa64/grub.cfg          
    接着 `TFTP RRQ aa64/grubaa64.efi` 和 `TFTP RRQ aa64/grub.cfg (推车生成, ARM64)`.
    如果看到的是取根下 `grub.cfg` / `EFI/...`: 说明 GRUB 没按 `aa64/` 找菜单 (1.3 的推测不成立), 先停, 回来改.
 2. **先确认菜单默认项是 "Boot from local disk"**, 让它倒计时走一次: 板子应退回固件、按启动顺序起本地盘 (或下一项). 这一步过了才往下.
-3. 再进一次, 手选 "Diagnostic Linux ... (HTTP fast)". 看:
+3. 再进一次, 手选 "Diagnostic Linux ... (TFTP)". 看:
    - GRUB 能不能起 Alpine 的 zboot 内核 (起不来: 记下报错, 试 TFTP 项; 都不行要换 GRUB 或换 Debian 的 grubnetaa64);
    - 串口有没有输出 (没有: `e` 改 `ttyAMA1` 或去掉 `console=ttyAMA0` 只留 SPCR 自动);
    - initramfs 能否拿到地址、下 modloop、装包 (卡在 `Installing packages`: 子集仓库缺包, 看错误里的包名);

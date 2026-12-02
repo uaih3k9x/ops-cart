@@ -225,10 +225,25 @@ def test_arm64_menu_diag_loads_ftgm_initrd():
     顺序要紧 (后解开的覆盖先解开的: 附加 cpio 里的 modules.dep 要盖住 initramfs-lts 自带的)."""
     menu = ps.grub_menu_arm64(IP)
     lines = [l.strip() for l in menu.splitlines() if l.strip().startswith("initrd ")]
-    assert lines == [f"initrd (http,{IP})/aa64/alpine/initramfs-lts (http,{IP})/aa64/alpine/ftgm-initrd.cpio.gz",
-                     "initrd /aa64/alpine/initramfs-lts /aa64/alpine/ftgm-initrd.cpio.gz"]
+    assert lines == ["initrd /aa64/alpine/initramfs-lts /aa64/alpine/ftgm-initrd.cpio.gz",
+                     f"initrd (http,{IP})/aa64/alpine/initramfs-lts (http,{IP})/aa64/alpine/ftgm-initrd.cpio.gz"]
     assert ps.ARM64_NIC_INITRD == "aa64/alpine/ftgm-initrd.cpio.gz"
     assert "modules=" not in menu                               # 加载清单在 cpio 的 /etc/modules 里, 菜单不重复写
+
+
+def test_arm64_menu_tftp_diag_first_and_titles_honest():
+    """#129: 飞腾板上 GRUB 的 HTTP 拉 28 MB initramfs 反复卡死 (且成功时也要半分钟以上), TFTP 拉 13 + 28 MB 只要 5 秒.
+    诊断项 TFTP 排第一 (紧跟本地盘), 标题不再写 fast / slow; HTTP 项标明可能卡住. 默认项仍是本地盘."""
+    menu = ps.grub_menu_arm64(IP)
+    titles = [e.split("'")[1] for e in menu.split("menuentry ")[1:]]
+    assert titles[0] == ps.LOCAL_TITLE
+    assert titles[1] == f"{ps.ARM64_DIAG_TITLE} (TFTP)"
+    assert titles[2].startswith(f"{ps.ARM64_DIAG_TITLE} (HTTP") and "stall" in titles[2]
+    assert not any("fast" in t or "slow" in t for t in titles)
+    entries = menu.split("menuentry ")
+    assert "linux /aa64/alpine/vmlinuz-lts " in entries[2] and f"(http,{IP})" not in entries[2]
+    assert f"linux (http,{IP})/aa64/alpine/vmlinuz-lts " in entries[3]
+    assert all(t.isascii() and "'" not in t and "\\" not in t for t in titles)
 
 
 def test_arm64_menu_passes_gates():

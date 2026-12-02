@@ -953,15 +953,16 @@ ARM64_CONSOLE = "earlycon console=tty0 console=ttyAMA0,115200"
 
 
 def grub_menu_arm64(ip):
-    """aa64/grub.cfg: 第 0 项本地盘 (exit 退回固件按 BootOrder 往下走), 超时 10 秒; 后面诊断 Linux 两条路 (HTTP 快 / TFTP 慢,
-    modloop 和包总是 HTTP; initrd 级联 ARM64_NIC_INITRD 带飞腾板载网卡驱动). 诊断项只能手选 (_manual_only 认 aa64/alpine), 不带 ssh_key (不开 sshd).
+    """aa64/grub.cfg: 第 0 项本地盘 (exit 退回固件按 BootOrder 往下走), 超时 10 秒; 后面诊断 Linux 两条路, TFTP 在前 (#129:
+    飞腾板上 GRUB 的 HTTP 拉大文件反复卡死, 成功时也慢; TFTP 13 + 28 MB 只要 5 秒), HTTP 标明可能卡住;
+    modloop 和包总是 HTTP (Linux 自己下, 不经 GRUB); initrd 级联 ARM64_NIC_INITRD 带飞腾板载网卡驱动). 诊断项只能手选 (_manual_only 认 aa64/alpine), 不带 ssh_key (不开 sshd).
     起来后 apkovl 里的 ops-diag-collect 自动只读收集一遍, 打包 PUT 到 ops_diag= 给的推车地址."""
     http = f"http://{ip}/{ARM64_DIAG}"
     args = (f"ip=dhcp alpine_repo={http}/repo/main,{http}/repo/community modloop={http}/modloop-lts "
             f"pkgs={','.join(ARM64_DIAG_PKGS)} apkovl=http://{ip}/{ARM64_APKOVL} "
             f"ops_diag=http://{ip}:{DIAG_UPLOAD_PORT}/diag/ {ARM64_CONSOLE}")
     out = []
-    for src, label in ((f"(http,{ip})", "HTTP fast"), ("", "TFTP slow")):
+    for src, label in (("", "TFTP"), (f"(http,{ip})", "HTTP, GRUB may stall on large files")):
         out.append(f"menuentry '{ARM64_DIAG_TITLE} ({label})' {{\n"
                    f"    linux {src}/{ARM64_DIAG}/vmlinuz-lts {args}\n"
                    f"    initrd {src}/{ARM64_DIAG}/initramfs-lts {src}/{ARM64_NIC_INITRD}\n}}\n")
