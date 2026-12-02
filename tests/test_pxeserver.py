@@ -1692,6 +1692,18 @@ def test_second_client_inside_window_keeps_original_deadline(tmp_path):
     assert g.state == "expired"
 
 
+def test_single_pxe_machine_keeps_address_after_second_client_shows_up(tmp_path):
+    """单机 PXE 过 -> 到时后来了第 2 台 (转 expired) -> 第 1 台是窗口里 PXE 过的, 重启再要照给."""
+    d, g, clock, _ = _single_dhcp(tmp_path)
+    _pxe_boot(d, clock)
+    clock.t += 1900
+    g.tick()
+    assert d.handle(make_discover(mac=M2), None, now=clock.t) is None
+    assert g.state == "expired"
+    assert _yiaddr(d.handle(make_pxe_discover(mac=M1), None, now=clock.t)) == "192.0.2.10"
+    assert _yiaddr(d.handle(make_discover(mac=M1), None, now=clock.t)) == "192.0.2.10"
+
+
 def test_single_client_stays_away_from_foreign_dhcp(tmp_path):
     """单机直连也一样: 有别人 DHCP 的证据就不给地址, 守卫原样."""
     d, g, clock, _ = _single_dhcp(tmp_path)
