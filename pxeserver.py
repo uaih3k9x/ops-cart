@@ -210,10 +210,12 @@ class PxeGuard:
     - serving: 链路上没别的 DHCP, 自己发地址 (67 完整 DHCP) + 4011 proxyDHCP. 限时 serve_s 秒:
                整个网段的机器都可能拿到推车的地址, 车机/副屏醒目倒计时, 人可以续期
     - expired: 限时到了, 停发: 新机器一个地址都不给 (DISCOVER 只按代理模式回引导), 4011 照回;
-               已经拿到地址的机器 (多半装到一半) RENEWING/REBINDING 照常续租, 不让它中途断网
+               已经拿到地址的机器 (多半装到一半) RENEWING/REBINDING 照常续租, 不让它中途断网;
+               窗口里经 PXE 拿到过地址的机器 (known, #125) 照常走完整 DHCP: 被测机重启再 PXE、进系统再要地址都给
     - proxy:   链路上有别的 DHCP, 不发地址; 67 只对 PXEClient 的 DISCOVER 回 yiaddr=0 的引导 OFFER, 4011 照回
     - starting / probing / no-link / no-ip: 一个包都不回
-    限时从第一次进 serving 算起; 掉线又插上 (iPXE 接管网卡那几秒) 不重来, 拔线超过 REPLUG_S 再插才重新计时.
+    限时从第一次进 serving 算起; 掉线又插上 (iPXE 接管网卡那几秒) 不重来, 拔线超过 REPLUG_S 再插才重新计时,
+    known 也只在这时清空 (换了地方接); 续期不清.
     续期: 车机写 renew_path, 或调 renew(); 从当前起再给 serve_s 秒. 有别人的 DHCP 时续期也不发地址.
     别人的证据: 启动时和 carrier 从 0 变 1 时主动探测 (probe 广播 DISCOVER, 收别人的 OFFER),
     被动看到 server-id 不是自己的 OFFER/ACK, 或客户端 REQUEST 选了别的服务器.
@@ -235,6 +237,7 @@ class PxeGuard:
         self.serve_s, self.renew_path = serve_s, renew_path
         self.until = None           # 这段限时到什么时候; None = 还没开始发 (或不限时)
         self._expired_told = False  # 这段限时的"到时"已经记过了
+        self.known = set()          # #125: 经 PXE 拿到过地址的 MAC (bytes), 到时后照常给; 重新插线才清
         self._down_at = None        # 上次掉线的时刻, 判断是不是重新插线
         self._renew_seen = now()    # 只认启动之后的续期请求, 上一次进程留下的不算
 
@@ -249,6 +252,19 @@ class PxeGuard:
     def may_renew(self):
         """已经发出去的租约能不能续 (到时停发后也续, 别让装到一半的机器断网)."""
         return self.state in ("serving", "expired")
+
+    def may_serve_known(self, mac):
+        """限时到了以后, 这台还给不给完整 DHCP: 窗口里经 PXE 拿到过地址, 且没有别人 DHCP 的证据
+        (证据一出现就不给, 不等 tick 转代理). proxy / no-link / probing / no-ip 一律不给."""
+        with self._lock:
+            return self.other is None and self.may_renew() and mac in self.known
+
+    def pxe_acked(self, mac):
+        """DhcpServer 给 PXE 客户端 (option 60 PXEClient) ACK 了地址: 记进 known."""
+        with self._lock:
+            if mac not in self.known:
+                self.known.add(mac)
+                self.log.info("装机口记下 PXE 机器 %s: 限时到了也照常给它地址 (重新插线才清)", mac.hex(":", 1))
 
     def foreign(self, server, how, offered=None):
         with self._lock:
@@ -270,6 +286,7 @@ class PxeGuard:
                 self.other = None           # 插到别处了: 旧证据作废, 以这次探测 + 探测期间的被动监听为准
                 if self._down_at is not None and self.now() - self._down_at >= REPLUG_S:
                     self.until = None       # 人重新插的线: 新开一段限时
+                    self.known.clear()      # 换了地方接: 上一处 PXE 过的机器不再放行
                     self._down_at = None
                 self._set("probing", f"{self.iface} 刚接上, 探测有没有别的 DHCP")
         if link and not self._link and not self._run_probe():
@@ -300,12 +317,14 @@ class PxeGuard:
         if now < self.until:
             self._set("serving", f"自己给整个网段发地址, 到 {_hhmm(self.until)} 自动停")
             return
-        self._set("expired", f"自己发地址 {self.serve_s // 60} 分钟到时, 已停发 (只续已发出的租约)")
+        self._set("expired", f"自己发地址 {self.serve_s // 60} 分钟到时, 已停发新机器 "
+                             f"(已发出的租约照续, 窗口里 PXE 过的 {len(self.known)} 台照常给)")
         if not self._expired_told:
             self._expired_told = True
             self.log.warning("装机口 %s %s", self.iface, self.detail)
             self.event(f"装机口 {self.iface} 自己发地址 {self.serve_s // 60} 分钟到时, 已停发: "
-                       f"新机器不给地址, 已发出的租约照常续; 车机上可续期")
+                       f"新机器不给地址, 已发出的租约照常续, 窗口里 PXE 过的 {len(self.known)} 台照常给; "
+                       f"车机上可续期")
 
     def renew(self, by="车机"):
         """续期: 从现在起再发 serve_s 秒. 有别人的 DHCP / 没插线时只记下新的到期时间, 状态不变."""
@@ -631,6 +650,9 @@ class DhcpServer:
             return None
         now = time.time() if now is None else now
         if not self._leasing():
+            if self._renewing() and self.guard.may_serve_known(parsed[1]):
+                with self._lock:
+                    return self._handle(msg, addr, parsed, now, known=True)
             if self._renewing() and parsed[2].get(53, b"")[0:1] == b"\x03" and msg[12:16] != bytes(4):
                 with self._lock:
                     return self._renew_only(msg, parsed, now)
@@ -650,7 +672,8 @@ class DhcpServer:
         self.log.info("DHCP REQUEST %s -> ACK %s (限时已到, 只续已发出的租约)", mac.hex(":", 1), ciaddr)
         return self._reply(msg, b"\x05", ciaddr, opts)
 
-    def _handle(self, msg, addr, parsed, now):
+    def _handle(self, msg, addr, parsed, now, known=False):
+        """known: 限时已到, 这台是窗口里 PXE 过的 (守卫 may_serve_known), 照常给, 日志标一下."""
         xid, mac, opts = parsed
         mac_hex = mac.hex(":", 1)
         msg_type = opts.get(53, b"")[0:1]
@@ -661,6 +684,7 @@ class DhcpServer:
         req_ip = socket.inet_ntoa(opts[50]) if len(opts.get(50, b"")) == 4 else \
             (ciaddr if ciaddr != "0.0.0.0" else None)
         lease = self.leases.get(mac)
+        tag = " (限时已到, 窗口里 PXE 过的机器照常给)" if known else ""
         if vendor and msg_type == b"\x01" and addr:
             self.log.info("DHCP 客户端 %s vendor=%r arch=%s src=%s:%d", mac_hex,
                           vendor, opts.get(93, b"").hex(), addr[0], addr[1])
@@ -669,8 +693,8 @@ class DhcpServer:
             if ip is None:
                 self.log.warning("DHCP DISCOVER %s: 地址池已用完, 不回 OFFER", mac_hex)
                 return None
-            self.log.info("DHCP DISCOVER %s -> OFFER %s bootfile=%s", mac_hex, ip,
-                          self._bootfile(opts, mac))
+            self.log.info("DHCP DISCOVER %s -> OFFER %s bootfile=%s%s", mac_hex, ip,
+                          self._bootfile(opts, mac), tag)
             return self._reply(msg, b"\x02", ip, opts)
         if msg_type == b"\x03":  # REQUEST
             if server_id and not ours:
@@ -684,7 +708,9 @@ class DhcpServer:
                 return build_dhcp_reply(msg, 2, "0.0.0.0", self.ip, [
                     encode_opt(53, b"\x06"), encode_opt(54, (self.ip,))])  # NAK
             lease[1] = now + self.LEASE_S
-            self.log.info("DHCP REQUEST %s -> ACK %s", mac_hex, lease[0])
+            self.log.info("DHCP REQUEST %s -> ACK %s%s", mac_hex, lease[0], tag)
+            if self.guard is not None and vendor.startswith("PXEClient"):
+                self.guard.pxe_acked(mac)
             return self._reply(msg, b"\x05", lease[0], opts)
         if msg_type in (b"\x04", b"\x07") and (ours or not server_id):  # DECLINE / RELEASE
             ip = req_ip if msg_type == b"\x04" else ciaddr
