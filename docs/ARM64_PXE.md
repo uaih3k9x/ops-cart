@@ -287,7 +287,14 @@ curl -s -o /dev/null -w '%{http_code}\n' http://<PXE_IP>/aa64/grub.cfg          
 `PMPDISABLE=1` (论坛上有 PXE 长跑卡住加这个解决的)、`TCPDISABLE=1`、`RTCSYNC=0` (不改板子 RTC)、`CPUSEL=PARALLEL`.
 以后要收报告: 给 pxeserver 的 TFTP 加一个只允许写某个目录的 WRQ, 单独做.
 
-**部署**: `sudo install -d /opt/pxe/tftp/mt86site`, 拷入 Site 包 `EFI/BOOT/` 下所有文件, `mt86.cart.cfg` 拷成 `mt86.cfg`, `chown -R root:root`、`restorecon -R`.
+**实测 (#128, 固件直拉)**: MemTest86 起来后按 **TFTP 根** 找支持文件, 不是引导文件所在的 `mt86site/`:
+依次 RRQ `blacklist.cfg`、`unifont.bin`、`<主板名>-mt86.cfg`、`<内存容量>-mt86.cfg`、`mt86.cfg`. 一个都没取到时按默认配置
+(PMPDISABLE=0、RTCSYNC=1) "Synchronizing with PXE Server", 发了一个 TFTP 写请求 (WRQ, 推车不收), 随后同步异常挂死.
+所以支持文件 (除三个 `BOOT*.efi`) 要在 tftp 根再放一份, `mt86.cfg` 用推车版 (`mt86.cart.cfg`: PMPDISABLE=1、TCPDISABLE=1、RTCSYNC=0、AUTOREPORT=0).
+
+**部署**: `sudo install -d /opt/pxe/tftp/mt86site`, 拷入 Site 包 `EFI/BOOT/` 下所有文件, `mt86.cart.cfg` 拷成 `mt86.cfg`;
+再把除 `BOOT*.efi` 以外的支持文件 (`blacklist.cfg customtests.cfg mt86.cfg mt86.png mt86head.htm mt86foot.htm report.css SPD.spd unifont.bin`,
+`mt86.cfg` 用推车版) 拷到 tftp 根; `chown -R root:root`、`restorecon -R`. 回滚时根下这几个文件一起删.
 回滚: `sudo rm -rf /opt/pxe/tftp/mt86site` (菜单项留着, 选了只会报找不到文件).
 
 **实机要记的**: MemTest86 识别到几个核 (屏幕上 CPU 一栏 / 结果页; 飞腾上 UEFI 工具可能只认到 1 核, 此前鲲鹏上就这样 —— 多核靠固件的 MP Services);
