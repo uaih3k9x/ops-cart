@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ARM64 诊断盘备料: Rocky 的 grubaa64.efi + Alpine aarch64 netboot (lts 内核) + 本地子集 apk 仓库 + apkovl.
+"""ARM64 诊断盘备料: Rocky 的 grubaa64.efi (+ 同版本 arm64-efi 模块, #127) + Alpine aarch64 netboot (lts 内核) + 本地子集 apk 仓库 + apkovl.
 
 装机口那边不保证能上外网, 所以诊断系统要的包 (pxeserver.ARM64_DIAG_PKGS + alpine-base 的依赖闭包) 都预先下好,
 推车 80 口 HTTP 从 tftp/aa64/alpine/repo/ 出; apk 在板子上用官方签名的 APKINDEX 校验每个包.
@@ -14,8 +14,11 @@ import hashlib
 import io
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 
 import pxeserver
@@ -27,6 +30,10 @@ ALPINE_BRANCH, ALPINE_VER = "v3.24", "3.24.4"
 ALPINE_MIRROR = "https://dl-cdn.alpinelinux.org/alpine"
 ALPINE_REPOS = ("main", "community")
 ROCKY_TREE = "https://download.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os"
+# #127: Rocky 的 aarch64 GRUB 镜像内置模块里没有 chain (RHEL 打包时只给 x86 加), chainloader 找不到.
+# 镜像内置前缀 /EFI/BOOT, 网络启动时 = TFTP 根下 EFI/BOOT; 缺的命令按 arm64-efi/command.lst 从这里自动加载模块.
+# 模块要和镜像同一版本 (按符号链接进镜像), 从镜像的 SBAT 读版本, 取同版本的 grub2-efi-aa64-modules.
+ARM64_GRUB_MODDIR = "EFI/BOOT/arm64-efi"
 BASE_PKGS = ("alpine-base", "openssl")      # initramfs 总会装 alpine-base; modloop 验签要 openssl
 # 进子集仓库但开机不装 (不在 pxeserver.ARM64_DIAG_PKGS / 菜单 pkgs= 里): 要写盘的活登录后手动 apk add.
 # sgdisk、mkfs.vfat: 本地盘 WinPE (arm64_winpe_local.py prepare, docs/ARM64_WINPE.md 第 7 节)
@@ -180,6 +187,53 @@ def treeinfo_sha256(text, path):
     raise KeyError(path)
 
 
+def grub_rpm_version(efi):
+    """grubaa64.efi 的 SBAT 段 -> grub2 的 rpm 版本 (如 2.06-134.el9.rocky.0.2); 优先 rocky 行, 没有用 rh 行."""
+    for vendor in (rb"grub\.rocky", rb"grub\.rh"):
+        m = re.search(vendor + rb",\d+,[^,\n]*,grub2,([0-9][^,\s]*),", efi)
+        if m:
+            return m.group(1).decode()
+    raise ValueError("grubaa64.efi 里找不到 grub2 的 SBAT 版本行")
+
+
+def grub_modules_rpm(version):
+    return f"grub2-efi-aa64-modules-{version}.noarch.rpm"
+
+
+def repomd_primary(text):
+    """repodata/repomd.xml -> primary.xml.gz 的相对路径."""
+    m = re.search(r'<data type="primary">.*?<location href="([^"]+)"', text, re.S)
+    if not m:
+        raise KeyError("repomd.xml 里没有 primary")
+    return m.group(1)
+
+
+def primary_package(text, filename):
+    """primary.xml 里某个 rpm 文件 -> (相对路径, sha256); 没有抛 KeyError."""
+    for pkg in re.findall(r"<package .*?</package>", text, re.S):
+        loc = re.search(r'<location href="([^"]+)"', pkg)
+        if loc and os.path.basename(loc.group(1)) == filename:
+            return loc.group(1), re.search(r'<checksum type="sha256"[^>]*>([0-9a-fA-F]+)<', pkg).group(1)
+    raise KeyError(filename)
+
+
+def extract_grub_modules(rpm, dest):
+    """rpm 里 usr/lib/grub/arm64-efi/ 的 *.mod / *.lst -> dest (先清空). bsdtar 解 (libarchive 认 rpm).
+    -> 文件名列表. 没有 chain.mod 抛 ValueError (这次就是为它来的)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(["bsdtar", "-xf", rpm, "-C", tmp], check=True)
+        src = os.path.join(tmp, "usr", "lib", "grub", "arm64-efi")
+        names = sorted(n for n in (os.listdir(src) if os.path.isdir(src) else ())
+                       if n.endswith((".mod", ".lst")))
+        if "chain.mod" not in names:
+            raise ValueError(f"{rpm} 里没有 arm64-efi/chain.mod")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest)
+        for n in names:
+            shutil.copyfile(os.path.join(src, n), os.path.join(dest, n))
+    return names
+
+
 def sha256_line(text):
     """官方 .sha256 文件 ("<hex>  <文件名>") -> hex."""
     return text.split()[0]
@@ -232,6 +286,19 @@ def fetch(staging, log=print):
     verify_sha256(grub, treeinfo_sha256(tree, "EFI/BOOT/grubaa64.efi"))
     row(grub, f"{ROCKY_TREE}/EFI/BOOT/grubaa64.efi", f"Rocky {ver} .treeinfo sha256")
     log(f"grubaa64.efi (Rocky {ver}) ok")
+
+    # 同版本 arm64-efi 模块 (#127): repodata primary 里的 sha256
+    with open(grub, "rb") as f:
+        gver = grub_rpm_version(f.read())
+    primary = repomd_primary(_get(f"{ROCKY_TREE}/repodata/repomd.xml").decode())
+    href, want = primary_package(gzip.decompress(_get(f"{ROCKY_TREE}/{primary}")).decode(), grub_modules_rpm(gver))
+    rpm = _get(f"{ROCKY_TREE}/{href}", os.path.join(dl, "rocky", os.path.basename(href)))
+    verify_sha256(rpm, want)
+    moddir = os.path.join(tftp, ARM64_GRUB_MODDIR)
+    for n in extract_grub_modules(rpm, moddir):
+        row(os.path.join(moddir, n), f"{ROCKY_TREE}/{href}:usr/lib/grub/arm64-efi/{n}",
+            f"rpm sha256 (repodata primary, grub2 {gver})")
+    log(f"arm64-efi 模块 (grub2 {gver}) ok")
 
     # Alpine netboot: 官方 .sha256; 只取 lts 三件
     rel = f"{ALPINE_MIRROR}/{ALPINE_BRANCH}/releases/aarch64"

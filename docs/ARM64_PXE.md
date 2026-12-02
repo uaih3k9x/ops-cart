@@ -42,6 +42,12 @@
   在这里只是多一层出错点. 不开安全启动时 GRUB 直接起, 也不校验内核签名 (Alpine 内核没有微软链签名, 本来就需要关安全启动).
   板子要是开着安全启动: GRUB 会被固件拒绝 (没有 shim 就没有可信链), 这时到固件里关掉安全启动; 或者把 `PXE_ARM64_FILE`
   改成 `aa64/BOOTAA64.EFI` (Rocky 的 shimaa64) —— 但 Alpine 内核照样过不了 shim, 所以只建议关安全启动.
+- **镜像里没有 `chainloader` (#127)**: RHEL/Rocky 的签名 GRUB 镜像内置模块是固定清单, `chain` 只给 x86 加了, aarch64 镜像没有,
+  菜单里靠 `chainloader` 的项 (MemTest86、两项 WinPE) 报 `can't find command 'chainloader'`. 不换镜像: 镜像内置前缀是 `/EFI/BOOT`,
+  网络启动时 = TFTP 根下 `EFI/BOOT`, 内置没有的命令 GRUB 按 `EFI/BOOT/arm64-efi/command.lst` 自动从 TFTP 加载模块.
+  所以把**同一版本**的 `grub2-efi-aa64-modules` (noarch) 里的 `*.mod`/`*.lst` 放到 TFTP 根 `EFI/BOOT/arm64-efi/` (约 5 MB),
+  菜单不用改. 版本必须和镜像一致 (fetch 从镜像的 SBAT 读 grub2 版本再取同版本的包). 安全启动开着时 GRUB 不加载外部模块 ——
+  这几项本来就要求关安全启动. QEMU aarch64 + EDK2 验过: 没有这个目录报同样的错, 放上后选 MemTest86 直接进.
 - Rocky 9.9 自己的 aarch64 内核和 Alpine 的 `vmlinuz-lts` 都是 EFI zboot 格式 (PE 头 + `zimg` + gzip),
   Rocky 的 GRUB 能起自家内核, 推测也能起 Alpine 的 —— **推测, 要实机确认**.
 
@@ -160,6 +166,7 @@ D2000 走 ACPI 时 PCIe 是标准 ECAM (`PCI_HOST_GENERIC=y`), 一般通用发�
 
 ```
 aa64/grubaa64.efi                      Rocky 9.9 BaseOS aarch64 EFI/BOOT/grubaa64.efi (.treeinfo sha256)
+EFI/BOOT/arm64-efi/*.mod *.lst         同版本 grub2-efi-aa64-modules 里的模块 (repodata primary sha256), GRUB 按需加载 chain 等 (#127)
 aa64/alpine/vmlinuz-lts                Alpine 3.24.4 netboot tarball 里的 boot/ (tarball sha256 + GPG)
 aa64/alpine/initramfs-lts
 aa64/alpine/modloop-lts
@@ -179,7 +186,8 @@ aa64/alpine/ftgm-initrd.cpio.gz        scripts/arm64_nic_initrd.py 生成 (飞�
 python3 arm64_diag_core.py fetch --staging ~/code/pxeserver-arm64-staging
 ```
 
-- 下 Rocky `.treeinfo` 和 `grubaa64.efi` 并核对 sha256; 下 Alpine netboot tarball 核对官方 `.sha256` (另可用 `.asc` + ncopa 的公钥手工验 GPG), 取 lts 三件;
+- 下 Rocky `.treeinfo` 和 `grubaa64.efi` 并核对 sha256; 从镜像 SBAT 读 grub2 版本, 按仓库 `repodata` 的 sha256 下同版本 `grub2-efi-aa64-modules`,
+  用 `bsdtar` 解出 `*.mod`/`*.lst` 到 `tftp/EFI/BOOT/arm64-efi/` (#127); 下 Alpine netboot tarball 核对官方 `.sha256` (另可用 `.asc` + ncopa 的公钥手工验 GPG), 取 lts 三件;
   下两个官方 `APKINDEX.tar.gz`, 按 `ARM64_DIAG_PKGS` + `alpine-base` + `openssl` 解依赖闭包, 下这些 `.apk`; 生成 apkovl;
   写 `<staging>/SOURCES.tsv` (路径 大小 sha256 来源 校验方式). 落盘布局 = tftp 根的相对路径, 部署直接拷 `tftp/aa64`.
 - apk 包本身不在这里逐个校验: 板子上的 apk 用 initramfs 自带的 Alpine 公钥验 APKINDEX 签名, 再按索引里的校验和验每个包.
@@ -199,6 +207,10 @@ rsync -a ~/code/pxeserver-arm64-staging/tftp/aa64/ <推车>:/tmp/aa64/
 sudo install -d -o root -g root -m 0755 /opt/pxe/tftp/aa64
 sudo cp -a /tmp/aa64/. /opt/pxe/tftp/aa64/ && sudo chown -R root:root /opt/pxe/tftp/aa64
 sudo restorecon -R /opt/pxe/tftp/aa64          # SELinux enforcing
+rsync -a ~/code/pxeserver-arm64-staging/tftp/EFI/BOOT/arm64-efi/ <推车>:/tmp/arm64-efi/     # GRUB 模块 (#127)
+sudo install -d -o root -g root -m 0755 /opt/pxe/tftp/EFI/BOOT/arm64-efi
+sudo cp -a /tmp/arm64-efi/. /opt/pxe/tftp/EFI/BOOT/arm64-efi/ && sudo chown -R root:root /opt/pxe/tftp/EFI/BOOT/arm64-efi
+sudo restorecon -R /opt/pxe/tftp/EFI/BOOT/arm64-efi
 # 3. 收包服务 + 防火墙
 sudo install -m 0644 deploy/systemd/pxe-diag-upload.service /etc/systemd/system/
 sudo install -m 0644 deploy/firewalld/pxe.xml /etc/firewalld/zones/pxe.xml && sudo firewall-cmd --reload
@@ -213,6 +225,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://<PXE_IP>/aa64/grub.cfg          
 ## 7. 回滚
 
 - 只想让推车不再引导 ARM 板子: `sudo rm -rf /opt/pxe/tftp/aa64` —— 板子取不到 `aa64/grubaa64.efi`, 固件转下一个启动项.
+- 只撤 GRUB 模块 (#127): `sudo rm -rf /opt/pxe/tftp/EFI/BOOT/arm64-efi` —— 回到 chainloader 找不到命令, Alpine 项不受影响.
 - 收包: `sudo systemctl disable --now pxe-diag-upload`, 防火墙恢复 `/root/pxe.xml.bak-arm64` 后 `firewall-cmd --reload`.
 - 代码: 回到上一个版本的 `pxeserver.py` / `httpserve.py`. 注意老代码会再把 `shimx64.efi` 发给 ARM 板子 (无害但起不来).
 

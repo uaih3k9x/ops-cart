@@ -131,6 +131,85 @@ def test_treeinfo_checksum():
         core.treeinfo_sha256(text, "EFI/BOOT/BOOTAA64.EFI")
 
 
+# ---- #127: Rocky 的 aarch64 GRUB 镜像没编进 chain, 同版本模块放 TFTP 根 EFI/BOOT/arm64-efi/ 让它自动加载
+
+SBAT = (b"\x00sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md\n"
+        b"grub,5,Free Software Foundation,grub,2.06,https//www.gnu.org/software/grub/\n"
+        b"grub.rh,2,Red Hat,grub2,2.06-134.el9,mailto:secalert@redhat.com\n"
+        b"grub.rocky,2,Rocky Linux,grub2,2.06-134.el9.rocky.0.2,mail:security@rockylinux.org\n\x00")
+
+
+def test_grub_rpm_version_from_sbat():
+    assert core.grub_rpm_version(b"MZ" + b"\x00" * 64 + SBAT) == "2.06-134.el9.rocky.0.2"
+    rh_only = SBAT.replace(b"grub.rocky", b"grub.other")
+    assert core.grub_rpm_version(rh_only) == "2.06-134.el9"          # 没有 rocky 行就退回 rh 行
+    with pytest.raises(ValueError):
+        core.grub_rpm_version(b"MZ no sbat here")
+
+
+def test_grub_modules_rpm_name_and_dir():
+    assert core.grub_modules_rpm("2.06-134.el9.rocky.0.2") == "grub2-efi-aa64-modules-2.06-134.el9.rocky.0.2.noarch.rpm"
+    assert core.ARM64_GRUB_MODDIR == "EFI/BOOT/arm64-efi"     # 镜像内置前缀 /EFI/BOOT, 网络启动时在 TFTP 根下
+
+
+REPOMD = """<?xml version="1.0"?><repomd xmlns="http://linux.duke.edu/metadata/repo">
+<data type="filelists"><location href="repodata/aaa-filelists.xml.gz"/></data>
+<data type="primary"><checksum type="sha256">x</checksum><location href="repodata/bbb-primary.xml.gz"/></data>
+</repomd>"""
+
+PRIMARY = """<metadata>
+<package type="rpm"><name>grub2-efi-aa64</name>
+<checksum type="sha256" pkgid="YES">1111</checksum>
+<location href="Packages/g/grub2-efi-aa64-2.06-134.el9.rocky.0.2.aarch64.rpm"/></package>
+<package type="rpm"><name>grub2-efi-aa64-modules</name>
+<checksum type="sha256" pkgid="YES">2222</checksum>
+<location href="Packages/g/grub2-efi-aa64-modules-2.06-134.el9.rocky.0.2.noarch.rpm"/></package>
+</metadata>"""
+
+
+def test_repodata_primary_and_package_checksum():
+    assert core.repomd_primary(REPOMD) == "repodata/bbb-primary.xml.gz"
+    href, sha = core.primary_package(PRIMARY, "grub2-efi-aa64-modules-2.06-134.el9.rocky.0.2.noarch.rpm")
+    assert href == "Packages/g/grub2-efi-aa64-modules-2.06-134.el9.rocky.0.2.noarch.rpm" and sha == "2222"
+    with pytest.raises(KeyError):
+        core.primary_package(PRIMARY, "grub2-efi-aa64-modules-9.99-1.noarch.rpm")
+
+
+def test_extract_grub_modules_keeps_only_mod_and_lst(tmp_path):
+    """bsdtar 解 rpm (libarchive 认 rpm, 也认 tar; 这里拿 tar 当替身), 只留 *.mod / *.lst."""
+    import shutil
+    import tarfile
+    if not shutil.which("bsdtar"):
+        pytest.skip("没有 bsdtar")
+    src = tmp_path / "src" / "usr" / "lib" / "grub" / "arm64-efi"
+    src.mkdir(parents=True)
+    for n in ("chain.mod", "efinet.mod", "command.lst", "moddep.lst", "kernel.img", "gdb_grub", "config.h"):
+        (src / n).write_text(n)
+    (tmp_path / "src" / "usr" / "lib" / "other.mod").write_text("x")
+    pkg = tmp_path / "fake.rpm"
+    with tarfile.open(pkg, "w") as t:
+        t.add(tmp_path / "src" / "usr", arcname="./usr")
+    dest = tmp_path / "out" / "EFI" / "BOOT" / "arm64-efi"
+    got = core.extract_grub_modules(str(pkg), str(dest))
+    assert sorted(os.listdir(dest)) == ["chain.mod", "command.lst", "efinet.mod", "moddep.lst"] == sorted(got)
+    assert (dest / "chain.mod").read_text() == "chain.mod"
+
+
+def test_extract_grub_modules_refuses_package_without_chain(tmp_path):
+    import shutil
+    import tarfile
+    if not shutil.which("bsdtar"):
+        pytest.skip("没有 bsdtar")
+    src = tmp_path / "usr" / "lib" / "grub" / "arm64-efi"
+    src.mkdir(parents=True)
+    (src / "command.lst").write_text("x")
+    pkg = tmp_path / "fake.rpm"
+    with tarfile.open(pkg, "w") as t:
+        t.add(tmp_path / "usr", arcname="usr")
+    with pytest.raises(ValueError):
+        core.extract_grub_modules(str(pkg), str(tmp_path / "out"))
+
+
 def test_sha256_line():
     assert core.sha256_line("9d10f9  alpine-netboot-3.24.4-aarch64.tar.gz\n") == "9d10f9"
 
