@@ -268,7 +268,18 @@ curl -s -o /dev/null -w '%{http_code}\n' http://<PXE_IP>/aa64/grub.cfg          
 - **A (先试): 经 GRUB chainloader**, 文件原样放 `mt86site/`. GRUB 用的是同一块网卡的 PXE, 固件里的 DHCP 应答还在, 推测它能找到 TFTP 服务器;
   它要是按 TFTP 根找支持文件, 就把 `unifont.bin`、`mt86.cfg`、`blacklist.cfg` (和 `customtests.cfg`/`report.css`/`mt86*.htm`/`mt86.png`/`SPD.spd`) 再拷一份到 tftp 根
   (ARM 那边 DHCP 的引导文件在 `aa64/`, 要是按引导文件所在目录找, 就拷到 `aa64/`). 看推车 `journalctl -u pxe-server` 里它 RRQ 的是哪个路径, 照着放.
-- **B (官方做法): DHCP 直接给 `BOOTAA64.efi`**, 不过 GRUB. 推车现在每个架构只给一个引导文件, 要做成 "按 MAC 临时切到 MemTest86" 那样的开关 (没做).
+- **B (官方做法): DHCP 直接给 `BOOTAA64.efi`**, 不过 GRUB. 已做成按 MAC 的一次性开关 (#128, 跟 arm64-winpe 共用状态文件
+  `/opt/pxe/arm64-winpe.json`, `build` 写 `mt86`, 同时只开一个目标):
+
+  ```sh
+  sudo python3 /opt/pxe/pxeserver.py arm64-mt86 --mac <板子 MAC> [--minutes 15]   # 下次 PXE 固件直接拿 mt86site/BOOTAA64.efi
+  sudo python3 /opt/pxe/pxeserver.py arm64-mt86 --off
+  ```
+
+  `BOOTAA64.efi` 经 TFTP 传完一次就自动关 (固件先问 tsize 再断开的那次不算), 过期也关; 别的机器、同一 MAC 报 x86 都不受影响.
+  **实测 (#128)**: 一块飞腾板经 A (GRUB chainloader, 模块见 1.2) 拉 `BOOTAA64.efi` 时, TFTP 刚开始就固件同步异常挂死
+  (换不同容量内存条, 异常地址恰好差 4 GiB, 低位相同 = 内存顶部同一段代码); 同一块板 GRUB 经 TFTP 拉 13 MB 内核正常,
+  固件直接 PXE 拿 1.8 MB 的 Windows 启动管理器也正常 —— 问题在 GRUB chainloader 这条路上, 不在 TFTP. 这块板用 B.
   A 不行再做 B.
 
 **推车 TFTP 只读**: 不收 TFTP 上传 (WRQ), 所以报告和管理控制台的 XML 状态都传不回推车, 结果看屏幕. 暂存目录 `mt86site/mt86.cart.cfg` 是建议配置

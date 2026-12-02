@@ -101,6 +101,10 @@ ARM64_WINPE_STATE = "/opt/pxe/arm64-winpe.json"
 ARM64_WINPE_BUILDS = {"22621": "Windows PE ARM64 23H2 (smoke test)",
                       "26100": "Windows PE ARM64 24H2 (expect fail: no LSE)"}
 ARM64_WINPE_MAX_MIN = 60
+# #128: 同一个一次性开关也能让固件直接拿 MemTest86 (build = "mt86"): 有的板子经 GRUB chainloader 拉它时固件异常挂死,
+# 固件直接 PXE 是 PassMark 官方做法. 子命令 arm64-mt86; 跟 WinPE 共用状态文件, 同时只开一个目标.
+ARM64_MT86 = "mt86"
+ARM64_ONESHOT = (*ARM64_WINPE_BUILDS, ARM64_MT86)
 
 
 def client_arch(opts):
@@ -640,6 +644,8 @@ class DhcpServer:
         if is_ipxe(opts) and (client_arch(opts) is None or client_arch(opts) in ARCH_X64_UEFI):
             return self.ipxe_script, []
         build = self._winpe_build(opts, mac)
+        if build == ARM64_MT86:
+            return arm64_oneshot_efi(build), []
         if build:       # option 252: WDS 用来告诉启动管理器 BCD 在 TFTP 上的路径 (不带就去取 \\Boot\\BCD), 结尾带 NUL 同 WDS
             return arm64_winpe_efi(build), [encode_opt(252, arm64_winpe_bcd(build) + "\0")]
         return arch_bootfile(opts, self.uefi_file, self.bios_file, self.arm64_file), []
@@ -975,6 +981,11 @@ def arm64_winpe_efi(build):
     return f"{ARM64_WINPE_DIR}/{build}/bootaa64.efi"
 
 
+def arm64_oneshot_efi(build):
+    """一次性开关的目标 -> 固件直接拿的引导文件."""
+    return f"{MT86_SITE_DIR}/BOOTAA64.efi" if build == ARM64_MT86 else arm64_winpe_efi(build)
+
+
 def arm64_winpe_bcd(build):
     """option 252 里的 BCD 路径 (启动管理器的写法: 反斜杠, 从 TFTP 根算); 跟 scripts/arm64_winpe_bcd.py 生成的布局一致."""
     return "\\" + f"{ARM64_WINPE_DIR}/{build}/boot/bcd".replace("/", "\\")
@@ -988,7 +999,7 @@ def arm64_winpe_armed(path, mac, now):
             st = json.load(f)
         build, until = st["build"], float(st["until"])
         # NaN / Infinity 时 now > until 恒假; 推车时钟回跳会把窗口拉长: 只认 [now, now + 上限] 里的 until
-        if norm_mac(st["mac"]) != norm_mac(mac) or build not in ARM64_WINPE_BUILDS \
+        if norm_mac(st["mac"]) != norm_mac(mac) or build not in ARM64_ONESHOT \
                 or not (math.isfinite(until) and now <= until <= now + ARM64_WINPE_MAX_MIN * 60):
             return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -997,9 +1008,9 @@ def arm64_winpe_armed(path, mac, now):
 
 
 def arm64_winpe_arm(path, mac, build, minutes=15, now=None):
-    """打开开关: 这台 MAC 在 minutes 分钟内下一次 ARM64 PXE 拿 Windows 启动管理器 (传完一次自动关)."""
-    if build not in ARM64_WINPE_BUILDS:
-        raise ValueError(f"build 只能是 {'/'.join(ARM64_WINPE_BUILDS)}: {build!r}")
+    """打开开关: 这台 MAC 在 minutes 分钟内下一次 ARM64 PXE 拿 Windows 启动管理器 / MemTest86 (传完一次自动关)."""
+    if build not in ARM64_ONESHOT:
+        raise ValueError(f"build 只能是 {'/'.join(ARM64_ONESHOT)}: {build!r}")
     if not 1 <= minutes <= ARM64_WINPE_MAX_MIN:
         raise ValueError(f"分钟数 1..{ARM64_WINPE_MAX_MIN}: {minutes}")
     now = time.time() if now is None else now
@@ -1020,10 +1031,18 @@ def arm64_winpe_disarm(path):
         return False
 
 
-def arm64_winpe_fetched(name):
-    """TFTP 请求名是不是某个 build 的 Windows 启动管理器 (正反斜杠、大小写都认)."""
+def arm64_winpe_fetched(name, path=ARM64_WINPE_STATE):
+    """TFTP 请求名是不是开关当前目标的引导文件 (正反斜杠、大小写都认) -> 目标名; 不是 / 没开 None.
+    只认开着的那个: 开的是 MemTest86 时 WinPE 的文件传完不算, 反之亦然."""
+    try:
+        with open(path) as f:
+            build = json.load(f)["build"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if build not in ARM64_ONESHOT:
+        return None
     n = name.replace("\\", "/").lstrip("/").lower()
-    return any(n == arm64_winpe_efi(b) for b in ARM64_WINPE_BUILDS)
+    return build if n == arm64_oneshot_efi(build).lower() else None
 
 
 def pxelinux_menu(ip):
@@ -1481,8 +1500,10 @@ class TftpServer:
                 self.log.info("TFTP %s 客户端中止: %s", name, e)   # PXE ROM 先问 tsize 再断开是常态
                 return
         self.log.info("TFTP %s %s", name, "传输完成" if done else "无 ACK, 放弃")
-        if done and arm64_winpe_fetched(name) and arm64_winpe_disarm(self.arm64_winpe_path):
-            self.event(f"ARM64 WinPE 启动管理器已传给 {client[0]}, 一次性开关已关")
+        target = arm64_winpe_fetched(name, self.arm64_winpe_path) if done else None
+        if target and arm64_winpe_disarm(self.arm64_winpe_path):
+            what = "MemTest86" if target == ARM64_MT86 else "WinPE 启动管理器"
+            self.event(f"ARM64 {what}已传给 {client[0]}, 一次性开关已关")
 
 
 # ---------------------------------------------------------------- main
@@ -1526,7 +1547,16 @@ def parse_args(argv):
     w.add_argument("--minutes", type=int, default=15, help=f"多久内有效 (1..{ARM64_WINPE_MAX_MIN}), 默认 15")
     w.add_argument("--off", action="store_true", help="关掉开关")
     w.add_argument("--state", default=ARM64_WINPE_STATE)
+    m = sub.add_parser("arm64-mt86", help="按 MAC 一次性: 那台 ARM64 下次 PXE 固件直接拿 MemTest86, 不过 GRUB (docs/ARM64_PXE.md)")
+    m.add_argument("--mac")
+    m.add_argument("--minutes", type=int, default=15, help=f"多久内有效 (1..{ARM64_WINPE_MAX_MIN}), 默认 15")
+    m.add_argument("--off", action="store_true", help="关掉开关 (WinPE 的也一起关, 同一个文件)")
+    m.add_argument("--state", default=ARM64_WINPE_STATE)
     args = ap.parse_args(argv)
+    if args.cmd == "arm64-mt86":
+        if not args.off and not args.mac:
+            ap.error("arm64-mt86 要 --mac (或 --off)")
+        args.build = ARM64_MT86
     if args.cmd == "arm64-winpe" and not args.off and not (args.mac and args.build):
         ap.error("arm64-winpe 要 --mac 和 --build (或 --off)")
     return args
@@ -1540,13 +1570,14 @@ def arm64_winpe_cli(args):
         doc = arm64_winpe_arm(args.state, args.mac, args.build, args.minutes)
     except ValueError as e:
         sys.exit(f"参数不对: {e}")
-    print(f"已开: {doc['mac']} 下次 ARM64 PXE 拿 {arm64_winpe_efi(doc['build'])} "
-          f"(BCD {arm64_winpe_bcd(doc['build'])}), {args.minutes} 分钟内有效, 传完一次自动关")
+    bcd = "" if doc["build"] == ARM64_MT86 else f" (BCD {arm64_winpe_bcd(doc['build'])})"
+    print(f"已开: {doc['mac']} 下次 ARM64 PXE 拿 {arm64_oneshot_efi(doc['build'])}{bcd}, "
+          f"{args.minutes} 分钟内有效, 传完一次自动关")
 
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    if args.cmd == "arm64-winpe":
+    if args.cmd in ("arm64-winpe", "arm64-mt86"):
         return arm64_winpe_cli(args)
     logging.basicConfig(
         level=logging.INFO,
