@@ -39,6 +39,7 @@ class ProxyGuard:
     def may_proxy(self): return True
     def may_renew(self): return False
     def foreign(self, *a, **k): pass
+    def note_client(self, mac): pass
 
 
 def dhcp(**kw):

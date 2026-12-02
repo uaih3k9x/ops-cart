@@ -1307,13 +1307,25 @@ class Clock:
         return self.t
 
 
-def timed_guard(tmp_path, box=None, events=None, serve_s=1800, clock=None):
+OWN = b"\x02\xca\x00\x00\x00\x01"                         # 推车装机口自己的 MAC (探测 DISCOVER 用它)
+SW1, SW2 = b"\x02\x00\x00\x00\x00\x0a", b"\x02\x00\x00\x00\x00\x0b"   # 交换机上另外两台机器
+
+
+def _multi(g):
+    """#125: 装机口上要过地址的不止一台 (接的是交换机): 走 #11 的限时."""
+    g.note_client(SW1)
+    g.note_client(SW2)
+
+
+def timed_guard(tmp_path, box=None, events=None, serve_s=1800, clock=None, multi=True):
     box = box or Box()
     clock = clock or Clock()
     g = PxeGuard("192.0.2.1", "eno1", FakeLog(), prefix=24, probe=box.probe, carrier=lambda: box.link,
                  addr=lambda: box.addr, state_path=str(tmp_path / "pxe-guard.json"),
                  event=(events.append if events is not None else lambda m: None), now=clock,
-                 serve_s=serve_s, renew_path=str(tmp_path / "pxe-renew.json"))
+                 serve_s=serve_s, renew_path=str(tmp_path / "pxe-renew.json"), own_mac=OWN)
+    if multi:
+        _multi(g)
     return g, box, clock
 
 
@@ -1375,6 +1387,7 @@ def test_long_unplug_starts_fresh_window(tmp_path):
     clock.t += _px.REPLUG_S
     box.link = True
     g.tick()
+    _multi(g)                                    # 重新插线后名单清空, 新地方照样多台
     assert g.state == "serving" and guard_state(tmp_path)["until"] == clock.t + 1800
 
 
@@ -1596,8 +1609,139 @@ def test_known_list_survives_short_flap_and_renew_but_not_replug(tmp_path):
     box.link = True
     g.tick()
     assert g.state == "serving"                                  # 新开一段窗口
+    _multi(g)
     _expire(g, clock)
     assert _yiaddr(d.handle(make_pxe_discover(mac=M1), None, now=clock.t)) == "0.0.0.0"
+
+
+# ---- #125 主规则: 装机口上自始至终只有一台机器要地址 (单机直连) 就不限时; 出现第 2 台回到 #11 的限时
+
+def _single_dhcp(tmp_path, events=None):
+    box = Box()
+    g, _, clock = timed_guard(tmp_path, box=box, events=events, multi=False)
+    g.tick()
+    d = dhcp_for_test()
+    d.guard = g
+    return d, g, clock, box
+
+
+def _lease(d, clock, mac=M1, ip="192.0.2.10"):
+    """普通 DHCP (不带 PXEClient) 拿一轮地址."""
+    assert _yiaddr(d.handle(make_discover(mac=mac), None, now=clock.t)) == ip
+    assert parse_dhcp(d.handle(_msg(mac, b"\x03", ip, "192.0.2.1"), None, now=clock.t))[2][53] == b"\x05"
+
+
+def test_single_client_never_expires(tmp_path):
+    """只有一台被测机直连: 窗口过了也照常发, 不要求 PXEClient; 状态文件里没有到期时间, 标 single."""
+    d, g, clock, _ = _single_dhcp(tmp_path)
+    _lease(d, clock)
+    clock.t += 1800 * 10
+    g.tick()
+    assert g.state == "serving" and g.may_reply()
+    st = guard_state(tmp_path)
+    assert st["leases"] is True and st["until"] is None and st["single"] is True and st["window"] == 1800
+    _lease(d, clock)                                              # 重启后重新要 (DISCOVER) 照给
+    assert parse_dhcp(d.handle(_msg(M1, b"\x03", "192.0.2.10"), None, now=clock.t))[2][53] == b"\x05"
+
+
+def test_single_client_first_arrival_after_window_is_served(tmp_path):
+    """插上线很久才开机: 窗口里一台都没来过, 到时后来的第一台照给 (还是一台)."""
+    d, g, clock, _ = _single_dhcp(tmp_path)
+    clock.t += 1800 * 3
+    g.tick()
+    assert g.state == "serving"
+    _lease(d, clock)
+
+
+def test_own_probe_mac_does_not_count(tmp_path):
+    """推车自己探测 DHCP 发的 DISCOVER 也会落到 67 口, 不算第 2 台."""
+    d, g, clock, _ = _single_dhcp(tmp_path)
+    d.handle(make_discover(mac=OWN), None, now=clock.t)    # (真机上探测只在 probing 时发, 那时不回包)
+    assert not g.clients
+    _lease(d, clock, ip="192.0.2.11")                       # .10 刚被上面那个 OFFER 占着
+    clock.t += 1900
+    g.tick()
+    assert g.state == "serving" and g.single()
+
+
+def test_second_client_after_window_falls_back_to_expired(tmp_path):
+    """到时后出现第 2 台: 按 #11 原规则 (从第一次发地址算 30 分钟), 已经过了就马上停发, 第 2 台拿不到."""
+    events = []
+    d, g, clock, _ = _single_dhcp(tmp_path, events=events)
+    _lease(d, clock)
+    clock.t += 1900
+    g.tick()
+    assert g.state == "serving"
+    assert d.handle(make_discover(mac=M2), None, now=clock.t) is None    # 第 2 台: 不给
+    assert g.state == "expired" and not g.may_reply() and not g.single()
+    st = guard_state(tmp_path)
+    assert st["state"] == "expired" and st["single"] is False and st["until"] == 1000 + 1800
+    assert any("第 2 台" in e for e in events)
+    renew = d.handle(_msg(M1, b"\x03", ciaddr="192.0.2.10"), None, now=clock.t)   # 第 1 台的租约照续
+    assert parse_dhcp(renew)[2][53] == b"\x05"
+
+
+def test_second_client_inside_window_keeps_original_deadline(tmp_path):
+    d, g, clock, _ = _single_dhcp(tmp_path)
+    _lease(d, clock)
+    clock.t += 600
+    _lease(d, clock, mac=M2, ip="192.0.2.11")                     # 窗口里第 2 台: 照给
+    assert g.state == "serving" and guard_state(tmp_path)["until"] == 1000 + 1800
+    clock.t += 1200
+    g.tick()
+    assert g.state == "expired"
+
+
+def test_single_client_stays_away_from_foreign_dhcp(tmp_path):
+    """单机直连也一样: 有别人 DHCP 的证据就不给地址, 守卫原样."""
+    d, g, clock, _ = _single_dhcp(tmp_path)
+    _lease(d, clock)
+    clock.t += 1900
+    g.tick()
+    g.foreign("198.51.100.1", "被动监听", "198.51.100.5")
+    assert g.state == "proxy" and not g.may_reply()
+    assert d.handle(make_discover(mac=M1), None, now=clock.t) is None
+
+
+def test_single_client_stops_when_unplugged(tmp_path):
+    d, g, clock, box = _single_dhcp(tmp_path)
+    _lease(d, clock)
+    clock.t += 1900
+    box.link = False
+    g.tick()
+    assert g.state == "no-link" and not g.may_reply()
+    assert d.handle(make_discover(mac=M1), None, now=clock.t) is None
+
+
+def test_client_list_survives_short_flap_but_not_replug(tmp_path):
+    """iPXE 闪断不清名单 (第 2 台还算数); 拔线 >= REPLUG_S 重插才清, 新地方又从单机算起."""
+    d, g, clock, box = _single_dhcp(tmp_path)
+    _lease(d, clock)
+    _lease(d, clock, mac=M2, ip="192.0.2.11")
+    box.link = False
+    g.tick()
+    clock.t += 5
+    box.link = True
+    g.tick()
+    clock.t += 1900
+    g.tick()
+    assert g.state == "expired"
+    box.link = False
+    g.tick()
+    clock.t += _px.REPLUG_S
+    box.link = True
+    g.tick()
+    assert g.single()
+    clock.t += 1900
+    g.tick()
+    assert g.state == "serving" and g.may_reply()
+
+
+def test_serve_notice_single_client():
+    n = _px.serve_notice({"state": "serving", "until": None, "window": 1800, "single": True}, 1000)
+    assert n["level"] == "serving" and n["left"] is None and "单机直连" in n["text"] and "不限时" in n["text"]
+    n = _px.serve_notice({"state": "serving", "until": 1000 + 754, "window": 1800, "single": False}, 1000)
+    assert n["text"] == "正在给整个网段发地址 剩 12:34"
 
 
 # 车机 / 副屏要显示的那一句 (两边共用)
@@ -1679,6 +1823,7 @@ def test_note_client_even_when_not_leasing(tmp_path):
         def may_reply(self): return False
         def may_proxy(self): return False
         def may_renew(self): return False
+        def note_client(self, mac): pass
     d.guard = Off()
     assert d.handle(make_discover(), ("0.0.0.0", 68)) is None
     assert _dhcp_mac() in json.loads(path.read_text())

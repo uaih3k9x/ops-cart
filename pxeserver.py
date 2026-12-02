@@ -181,6 +181,15 @@ def read_carrier(iface):
         return False
 
 
+def read_mac(iface):
+    """/sys/class/net/<iface>/address -> 6 字节; 读不到 None (推车自己探测 DHCP 用这个 MAC, #125 不算客户端)."""
+    try:
+        with open(f"/sys/class/net/{iface}/address") as f:
+            return bytes.fromhex(f.read().strip().replace(":", ""))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def iface_ipv4(iface):
     """网口的主 IPv4 地址 (SIOCGIFADDR, 不起子进程); 没有/不是 Linux 返回 None.
     只看主地址: 装机口按约定只配 PXE_IP 一个地址, 配成次地址时这里会当成没有, 宁可不回包."""
@@ -208,14 +217,16 @@ def default_probe():
 class PxeGuard:
     """装机口守卫, 决定 67 口发不发地址 (#11: 探到别人的 DHCP 不再停服, 转代理模式):
     - serving: 链路上没别的 DHCP, 自己发地址 (67 完整 DHCP) + 4011 proxyDHCP. 限时 serve_s 秒:
-               整个网段的机器都可能拿到推车的地址, 车机/副屏醒目倒计时, 人可以续期
+               整个网段的机器都可能拿到推车的地址, 车机/副屏醒目倒计时, 人可以续期.
+               单机直连 (#125: 这段插线里向 67 口要过地址的只有一台, 推车自己探测的不算) 不限时;
+               出现第 2 台就回到限时, 到期时间照旧从第一次发地址算, 已经过了就马上转 expired
     - expired: 限时到了, 停发: 新机器一个地址都不给 (DISCOVER 只按代理模式回引导), 4011 照回;
                已经拿到地址的机器 (多半装到一半) RENEWING/REBINDING 照常续租, 不让它中途断网;
                窗口里经 PXE 拿到过地址的机器 (known, #125) 照常走完整 DHCP: 被测机重启再 PXE、进系统再要地址都给
     - proxy:   链路上有别的 DHCP, 不发地址; 67 只对 PXEClient 的 DISCOVER 回 yiaddr=0 的引导 OFFER, 4011 照回
     - starting / probing / no-link / no-ip: 一个包都不回
     限时从第一次进 serving 算起; 掉线又插上 (iPXE 接管网卡那几秒) 不重来, 拔线超过 REPLUG_S 再插才重新计时,
-    known 也只在这时清空 (换了地方接); 续期不清.
+    known / clients 也只在这时清空 (换了地方接); 续期不清.
     续期: 车机写 renew_path, 或调 renew(); 从当前起再给 serve_s 秒. 有别人的 DHCP 时续期也不发地址.
     别人的证据: 启动时和 carrier 从 0 变 1 时主动探测 (probe 广播 DISCOVER, 收别人的 OFFER),
     被动看到 server-id 不是自己的 OFFER/ACK, 或客户端 REQUEST 选了别的服务器.
@@ -223,7 +234,8 @@ class PxeGuard:
     网口上得真有 --ip. 状态写 state_path (JSON), 车机自检和排障时看."""
 
     def __init__(self, ip, iface, log, probe=None, carrier=None, addr=None, state_path=GUARD_STATE,
-                 event=cart_event, now=time.time, prefix=None, serve_s=SERVE_S, renew_path=RENEW_PATH):
+                 event=cart_event, now=time.time, prefix=None, serve_s=SERVE_S, renew_path=RENEW_PATH,
+                 own_mac=None):
         self.ip, self.iface, self.log = ip, iface, log
         self.prefix = prefix        # 只写进状态文件, 车机拿它和 offered 比是不是同一网段
         self.probe = probe
@@ -238,12 +250,33 @@ class PxeGuard:
         self.until = None           # 这段限时到什么时候; None = 还没开始发 (或不限时)
         self._expired_told = False  # 这段限时的"到时"已经记过了
         self.known = set()          # #125: 经 PXE 拿到过地址的 MAC (bytes), 到时后照常给; 重新插线才清
+        self.clients = set()        # #125: 向 67 口要过地址的 MAC; 只有一台 = 单机直连, 不限时; 重新插线才清
+        self.own_mac = own_mac if own_mac is not None else (read_mac(iface) if iface else None)
         self._down_at = None        # 上次掉线的时刻, 判断是不是重新插线
         self._renew_seen = now()    # 只认启动之后的续期请求, 上一次进程留下的不算
 
     def may_reply(self):
-        """67 口能不能发地址. 限时到点就不发, 不等下一轮 tick 改状态."""
-        return self.state == "serving" and (self.until is None or self.now() < self.until)
+        """67 口能不能发地址. 限时到点就不发, 不等下一轮 tick 改状态; 单机直连不限时."""
+        return self.state == "serving" and (self.until is None or self.now() < self.until or self.single())
+
+    def single(self):
+        """单机直连 (#125): 这段插线里要过地址的不超过一台."""
+        return len(self.clients) <= 1
+
+    def note_client(self, mac):
+        """DhcpServer 每收到一个请求报一次 MAC. 第 2 台出现时回到限时 (已过期就马上停发)."""
+        with self._lock:
+            if mac == self.own_mac or mac in self.clients:
+                return
+            self.clients.add(mac)
+            if len(self.clients) != 2 or not self.serve_s or not self.iface:
+                return
+            when = f", 到 {_hhmm(self.until)} 自动停" if self.until else ""
+            self.log.warning("装机口 %s 出现第 2 台机器 %s, 不算单机直连了, 恢复限时", self.iface, mac.hex(":", 1))
+            self.event(f"装机口 {self.iface} 出现第 2 台机器, 不算单机直连了: 恢复 {self.serve_s // 60} 分钟限时 "
+                       f"(从第一次发地址算{when})")
+            if self.state in ("serving", "expired"):
+                self._serve()
 
     def may_proxy(self):
         """能不能回引导信息 (4011, 和代理模式下 67 口的 yiaddr=0 OFFER)."""
@@ -287,6 +320,7 @@ class PxeGuard:
                 if self._down_at is not None and self.now() - self._down_at >= REPLUG_S:
                     self.until = None       # 人重新插的线: 新开一段限时
                     self.known.clear()      # 换了地方接: 上一处 PXE 过的机器不再放行
+                    self.clients.clear()    # 新地方从单机直连重新算
                     self._down_at = None
                 self._set("probing", f"{self.iface} 刚接上, 探测有没有别的 DHCP")
         if link and not self._link and not self._run_probe():
@@ -313,7 +347,11 @@ class PxeGuard:
             self.log.warning("装机口 %s 上没有别的 DHCP, 自己给整个网段发地址, 限时 %d 分钟",
                              self.iface, self.serve_s // 60)
             self.event(f"装机口 {self.iface} 上没有别的 DHCP, 推车开始给整个网段发地址, "
-                       f"限时 {self.serve_s // 60} 分钟 (到 {_hhmm(self.until)} 自动停, 车机上可续期)")
+                       f"限时 {self.serve_s // 60} 分钟 (到 {_hhmm(self.until)} 自动停, 车机上可续期; "
+                       f"只有一台机器要地址时不限时)")
+        if self.single():
+            self._set("serving", f"单机直连, 不限时 (出现第 2 台机器就恢复 {self.serve_s // 60} 分钟限时)")
+            return
         if now < self.until:
             self._set("serving", f"自己给整个网段发地址, 到 {_hhmm(self.until)} 自动停")
             return
@@ -394,8 +432,10 @@ class PxeGuard:
 
     def _write(self):
         o = self.other or {}
+        single = bool(self.serve_s and self.iface) and self.single()
         doc = {"state": self.state, "detail": self.detail, "leases": self.state == "serving",
-               "until": self.until if self.serve_s else None, "window": self.serve_s,
+               "until": self.until if self.serve_s and not single else None, "window": self.serve_s,
+               "single": single,
                "server": o.get("server"), "offered": o.get("offered"),
                "iface": self.iface, "ip": self.ip, "prefix": self.prefix, "since": self.now(), "pid": os.getpid()}
         tmp = f"{self.state_path}.tmp"
@@ -423,6 +463,9 @@ def serve_notice(doc, now):
         return None
     until, window = doc.get("until"), doc.get("window")
     timed = isinstance(until, (int, float)) and not isinstance(until, bool)
+    if doc["state"] == "serving" and doc.get("single") is True:     # #125
+        return {"level": "serving", "left": None, "window": window,
+                "text": "单机直连, 不限时发地址 (出现第 2 台机器就恢复限时)"}
     if doc["state"] == "serving" and not timed:
         return {"level": "serving", "left": None, "window": window, "text": "正在给整个网段发地址 (不限时)"}
     left = max(0, int(until - now)) if timed else 0
@@ -638,6 +681,8 @@ class DhcpServer:
             return None
         if msg[0] != 1:
             return None
+        if self.guard is not None:          # #125: 数有几台在要地址 (第 2 台出现就回到限时, 先于下面的判断)
+            self.guard.note_client(parsed[1])
         if self.on_client is not None and parsed[2].get(53, b"")[0:1] == b"\x01":
             self.on_client(parsed[1].hex(":"), parsed[2].get(60, b"").decode("ascii", "replace"),
                            parsed[2].get(93, b"").hex())
