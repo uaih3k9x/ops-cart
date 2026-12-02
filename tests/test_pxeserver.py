@@ -1491,6 +1491,115 @@ def test_proxy_state_does_not_renew(tmp_path):
     assert d.handle(_msg(M1, b"\x03", ciaddr="192.0.2.10"), None) is None
 
 
+# ---- #125: 窗口里经 PXE 拿到过地址的机器, 到时后照常给 (整个网段的窗口不变)
+
+def _pxe_msg(mac, mtype, ip=None, server_id=None, ciaddr=None):
+    """固件 PXE / iPXE 的 REQUEST: 带 option 60 PXEClient."""
+    return _msg(mac, mtype, ip, server_id, ciaddr)[:-1] + encode_opt(60, PXE_VENDOR) + b"\xff"
+
+
+def _pxe_boot(d, clock, mac=M1, ip="192.0.2.10"):
+    """窗口里 PXE 一轮: DISCOVER -> OFFER -> REQUEST -> ACK."""
+    assert _yiaddr(d.handle(make_pxe_discover(mac=mac), None, now=clock.t)) == ip
+    assert parse_dhcp(d.handle(_pxe_msg(mac, b"\x03", ip, "192.0.2.1"), None, now=clock.t))[2][53] == b"\x05"
+
+
+def _expire(g, clock):
+    clock.t += 1900
+    g.tick()
+    assert g.state == "expired"
+
+
+def test_expired_keeps_serving_machine_that_pxe_booted_in_window(tmp_path):
+    """到时后: 窗口里 PXE 过的被测机重启再 PXE、进系统后 (同一网卡, 不带 PXEClient) 要地址都给."""
+    d, g, clock = _expired_dhcp(tmp_path)
+    _pxe_boot(d, clock)
+    _expire(g, clock)
+    assert _yiaddr(d.handle(make_pxe_discover(mac=M1), None, now=clock.t)) == "192.0.2.10"   # 重启再 PXE
+    assert parse_dhcp(d.handle(_pxe_msg(M1, b"\x03", "192.0.2.10", "192.0.2.1"), None,
+                               now=clock.t))[2][53] == b"\x05"
+    clock.t += DhcpServer.LEASE_S * 3                                                        # 跑了几个小时诊断
+    assert _yiaddr(d.handle(make_discover(mac=M1), None, now=clock.t)) == "192.0.2.10"       # 系统里的 DHCP
+    assert parse_dhcp(d.handle(_msg(M1, b"\x03", "192.0.2.10"), None, now=clock.t))[2][53] == b"\x05"  # INIT-REBOOT
+    assert d.handle(make_discover(mac=M2), None, now=clock.t) is None                        # 新机器照旧不给
+    assert _yiaddr(d.handle(make_pxe_discover(mac=M2), None, now=clock.t)) == "0.0.0.0"
+    assert not g.may_reply() and guard_state(tmp_path)["leases"] is False                   # 整个网段照旧停发
+
+
+def test_offer_alone_does_not_make_machine_known(tmp_path):
+    """只 DISCOVER 没 REQUEST (没真拿到地址) 不算."""
+    d, g, clock = _expired_dhcp(tmp_path)
+    d.handle(make_pxe_discover(mac=M1), None, now=clock.t)
+    _expire(g, clock)
+    assert _yiaddr(d.handle(make_pxe_discover(mac=M1), None, now=clock.t)) == "0.0.0.0"
+
+
+def test_non_pxe_ack_does_not_make_machine_known(tmp_path):
+    """普通电脑 (不走 PXE) 窗口里拿了地址, 到时后重启照旧拿不到: 只续没过期的租约."""
+    d, g, clock = _expired_dhcp(tmp_path)
+    d.handle(make_discover(mac=M1), None, now=clock.t)
+    d.handle(_msg(M1, b"\x03", "192.0.2.10", "192.0.2.1"), None, now=clock.t)
+    _expire(g, clock)
+    assert d.handle(make_discover(mac=M1), None, now=clock.t) is None
+    assert d.handle(_msg(M1, b"\x03", "192.0.2.10"), None, now=clock.t) is None
+
+
+def test_known_machines_never_bypass_foreign_dhcp(tmp_path):
+    """有别人 DHCP 的证据 (代理模式) 时, 已知机器也一个地址都不给: 守卫原样."""
+    d, g, clock = _expired_dhcp(tmp_path)
+    _pxe_boot(d, clock)
+    _expire(g, clock)
+    g.foreign("198.51.100.1", "被动监听", "198.51.100.5")
+    for _ in range(2):              # 一看到证据就不给, 不等下一轮 tick 转代理; tick 之后也不给
+        assert d.handle(make_discover(mac=M1), None, now=clock.t) is None
+        assert _yiaddr(d.handle(make_pxe_discover(mac=M1), None, now=clock.t)) == "0.0.0.0"
+        assert d.handle(_pxe_msg(M1, b"\x03", "192.0.2.10", "192.0.2.1"), None, now=clock.t) is None
+        g.tick()
+    assert g.state == "proxy"
+
+
+def test_known_machines_get_nothing_without_link(tmp_path):
+    d, g, clock = _expired_dhcp(tmp_path)
+    box = Box()
+    g.carrier = lambda: box.link
+    _pxe_boot(d, clock)
+    _expire(g, clock)
+    box.link = False
+    g.tick()
+    assert g.state == "no-link"
+    assert d.handle(make_pxe_discover(mac=M1), None, now=clock.t) is None
+
+
+def test_known_list_survives_short_flap_and_renew_but_not_replug(tmp_path):
+    """iPXE 闪断和车机续期都不清名单; 拔线 >= REPLUG_S 重插 (换了地方接) 才清."""
+    d, g, clock = _expired_dhcp(tmp_path)
+    box = Box()
+    g.carrier = lambda: box.link
+    _pxe_boot(d, clock)
+    _expire(g, clock)
+    box.link = False
+    g.tick()
+    clock.t += 5
+    box.link = True
+    g.tick()
+    assert g.state == "expired"
+    assert _yiaddr(d.handle(make_pxe_discover(mac=M1), None, now=clock.t)) == "192.0.2.10"
+    _px.request_renew(str(tmp_path / "pxe-renew.json"), now=clock.t + 1)
+    clock.t += 1
+    g.tick()
+    assert g.state == "serving"
+    _expire(g, clock)
+    assert _yiaddr(d.handle(make_pxe_discover(mac=M1), None, now=clock.t)) == "192.0.2.10"
+    box.link = False
+    g.tick()
+    clock.t += _px.REPLUG_S
+    box.link = True
+    g.tick()
+    assert g.state == "serving"                                  # 新开一段窗口
+    _expire(g, clock)
+    assert _yiaddr(d.handle(make_pxe_discover(mac=M1), None, now=clock.t)) == "0.0.0.0"
+
+
 # 车机 / 副屏要显示的那一句 (两边共用)
 
 def test_serve_notice_serving_countdown():
